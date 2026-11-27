@@ -289,7 +289,7 @@ FLASHMEM static void streamRxFlush (void)
     }
 }
 
-FLASHMEM static void websocketd_RxCancel (void)
+ISR_CODE static void ISR_FUNC(websocketd_RxCancel)(void)
 {
     if(xSemaphoreTake(rx_mux, portMAX_DELAY) == pdTRUE) {
         streambuffers.rxbuf.data[streambuffers.rxbuf.head] = ASCII_CAN;
@@ -299,7 +299,7 @@ FLASHMEM static void websocketd_RxCancel (void)
     }
 }
 
-FLASHMEM static bool streamSuspendInput (bool suspend)
+ISR_CODE static bool ISR_FUNC(streamSuspendInput)(bool suspend)
 {
     return stream_rx_suspend(&streambuffers.rxbuf, suspend);
 }

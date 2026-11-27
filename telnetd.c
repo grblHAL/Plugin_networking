@@ -1,7 +1,7 @@
 //
 // telnetd.c - lwIP "raw" telnet daemon
 //
-// v2.6 / 2026-03-30 / Io Engineering / Terje
+// v2.7 / 2026-11-15 / Io Engineering / Terje
 //
 
 /*
@@ -131,14 +131,14 @@ FLASHMEM static void streamRxFlush (void)
     streamSession.rxbuf.tail = streamSession.rxbuf.head;
 }
 
-FLASHMEM static void streamRxCancel (void)
+ISR_CODE static void ISR_FUNC(streamRxCancel)(void)
 {
     streamSession.rxbuf.data[streamSession.rxbuf.head] = ASCII_CAN;
     streamSession.rxbuf.tail = streamSession.rxbuf.head;
     streamSession.rxbuf.head = BUFNEXT(streamSession.rxbuf.head, streamSession.rxbuf);
 }
 
-FLASHMEM static bool streamSuspendInput (bool suspend)
+ISR_CODE static bool ISR_FUNC(streamSuspendInput)(bool suspend)
 {
     return stream_rx_suspend(&streamSession.rxbuf, suspend);
 }
