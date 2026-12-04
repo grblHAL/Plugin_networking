@@ -37,4 +37,9 @@
 bool ftpd_init (uint16_t port);
 void ftpd_poll (void);
 
-#endif              /* __FTPD_H__ */
+#if FTP_ENABLE_FTPS
+struct altcp_tls_config;
+bool ftpd_inits (struct altcp_tls_config *conf, uint16_t port);
+#endif
+
+#endif /* __FTPD_H__ */

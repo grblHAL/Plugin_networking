@@ -1,7 +1,7 @@
 //
 // websocketd.c - lwIP websocket daemon implementation
 //
-// v2.9 / 2026-09-03 / Io Engineering / Terje
+// v3.0 / 2026-11-15 / Io Engineering / Terje
 //
 
 /*
@@ -155,7 +155,7 @@ typedef struct ws_sessiondata
     frame_header_t header;
     uint32_t timeout;
     uint32_t timeoutMax;
-    struct tcp_pcb *pcb;
+    struct altcp_pcb *pcb;
     packet_chain_t packet;
     TickType_t lastSendTime;
     err_t lastErr;
@@ -505,8 +505,8 @@ FLASHMEM bool websocket_send_frame (websocket_t *session, const void *data, size
             msg[3] = size & 0xFF;
         }
 
-        if(tcp_write(((ws_sessiondata_t *)session)->pcb, msg, (u16_t)(size + hdr_len), TCP_WRITE_FLAG_COPY) == ERR_OK)
-            tcp_output(((ws_sessiondata_t *)session)->pcb);
+        if(altcp_write(((ws_sessiondata_t *)session)->pcb, msg, (u16_t)(size + hdr_len), TCP_WRITE_FLAG_COPY) == ERR_OK)
+            altcp_output(((ws_sessiondata_t *)session)->pcb);
 
         ((ws_sessiondata_t *)session)->lastSendTime = xTaskGetTickCount();
 
@@ -593,34 +593,34 @@ FLASHMEM static void websocket_err (void *arg, err_t err)
     websocket_unlink_session(session);
 }
 
-FLASHMEM static err_t websocket_poll (void *arg, struct tcp_pcb *pcb)
+FLASHMEM static err_t websocket_poll (void *arg, struct altcp_pcb *pcb)
 {
     ws_sessiondata_t *session = arg;
 
     if(!session)
-        tcp_close(pcb);
+        altcp_close(pcb);
     else {
         session->timeout++;
         if(session->timeoutMax && session->timeout > session->timeoutMax)
-            tcp_abort(pcb);
+            altcp_abort(pcb);
     }
 
     return ERR_OK;
 }
 
-FLASHMEM static void websocket_close_conn (ws_sessiondata_t *session, struct tcp_pcb *pcb)
+FLASHMEM static void websocket_close_conn (ws_sessiondata_t *session, struct altcp_pcb *pcb)
 {
     session->pcb = NULL;
     websocket_unlink_session(session);
 
-    tcp_arg(pcb, NULL);
-    tcp_recv(pcb, NULL);
-    tcp_sent(pcb, NULL);
-    tcp_err(pcb, NULL);
-    tcp_poll(pcb, NULL, 0);
+    altcp_arg(pcb, NULL);
+    altcp_recv(pcb, NULL);
+    altcp_sent(pcb, NULL);
+    altcp_err(pcb, NULL);
+    altcp_poll(pcb, NULL, 0);
 
-    if (tcp_close(pcb) != ERR_OK)
-        tcp_poll(pcb, websocket_poll, WEBSOCKETD_POLL_INTERVAL);
+    if(altcp_close(pcb) != ERR_OK)
+        altcp_poll(pcb, websocket_poll, WEBSOCKETD_POLL_INTERVAL);
 }
 
 //
@@ -788,8 +788,8 @@ FLASHMEM static uint32_t websocket_msg_parse (ws_sessiondata_t *session, uint8_t
                     plen -= session->header.payload_rem;
                     if(collect_msg_frame(&session->header, payload, session->header.payload_rem))
                         payload = session->header.frame;
-                    tcp_write(session->pcb, payload, session->header.payload_len, TCP_WRITE_FLAG_COPY);
-                    tcp_output(session->pcb);
+                    altcp_write(session->pcb, payload, session->header.payload_len, TCP_WRITE_FLAG_COPY);
+                    altcp_output(session->pcb);
                     session->state = WsState_Closing;
                 } else {
                     collect_msg_frame(&session->header, payload, plen);
@@ -823,8 +823,8 @@ FLASHMEM static uint32_t websocket_msg_parse (ws_sessiondata_t *session, uint8_t
                             for(j = 0; j < session->header.payload_len; j++)
                                 *buf++ = *pm++ ^ mask[i++ % 4];
 
-                            tcp_write(session->pcb, pong, session->header.payload_len + hdr_len, TCP_WRITE_FLAG_COPY);
-                            tcp_output(session->pcb);
+                            altcp_write(session->pcb, pong, session->header.payload_len + hdr_len, TCP_WRITE_FLAG_COPY);
+                            altcp_output(session->pcb);
                             free(pong);
                         }
                     }
@@ -873,14 +873,14 @@ FLASHMEM static uint32_t websocket_msg_parse (ws_sessiondata_t *session, uint8_t
 //
 // Queue incoming packet for processing
 //
-FLASHMEM static err_t websocket_recv (void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err)
+FLASHMEM static err_t websocket_recv (void *arg, struct altcp_pcb *pcb, struct pbuf *p, err_t err)
 {
     ws_sessiondata_t *session = arg;
 
     if(err != ERR_OK || p == NULL || session == NULL) {
 
         if (p != NULL) {
-            tcp_recved(pcb, p->tot_len);
+            altcp_recved(pcb, p->tot_len);
             pbuf_free(p);
         }
 
@@ -907,7 +907,7 @@ FLASHMEM static err_t websocket_recv (void *arg, struct tcp_pcb *pcb, struct pbu
             }
         }
 
-        tcp_recved(session->pcb, taken);
+        altcp_recved(session->pcb, taken);
 
         if(q == NULL) {
             pbuf_free(p);
@@ -924,7 +924,7 @@ FLASHMEM static err_t websocket_recv (void *arg, struct tcp_pcb *pcb, struct pbu
     return ERR_OK;
 }
 
-static err_t websocket_sent (void *arg, struct tcp_pcb *pcb, u16_t ui16len)
+static err_t websocket_sent (void *arg, struct altcp_pcb *pcb, u16_t ui16len)
 {
     ((ws_sessiondata_t *)arg)->timeout = 0;
 
@@ -940,7 +940,7 @@ static err_t websocket_sent (void *arg, struct tcp_pcb *pcb, u16_t ui16len)
  * @param apiflags directly passed to tcp_write
  * @return the return value of tcp_write
  */
-FLASHMEM static err_t http_write (struct tcp_pcb *pcb, const void *ptr, u16_t *length, u8_t apiflags)
+FLASHMEM static err_t http_write (struct altcp_pcb *pcb, const void *ptr, u16_t *length, u8_t apiflags)
 {
     u16_t len;
     err_t err;
@@ -953,8 +953,8 @@ FLASHMEM static err_t http_write (struct tcp_pcb *pcb, const void *ptr, u16_t *l
         return ERR_OK;
 
     do {
-        if ((err = tcp_write(pcb, ptr, len, apiflags)) == ERR_MEM) {
-            if (tcp_sndbuf(pcb) == 0 || tcp_sndqueuelen(pcb) >= TCP_SND_QUEUELEN)
+        if((err = altcp_write(pcb, ptr, len, apiflags)) == ERR_MEM) {
+            if(altcp_sndbuf(pcb) == 0 || altcp_sndqueuelen(pcb) >= TCP_SND_QUEUELEN)
         /* no need to try smaller sizes */
                 len = 1;
             else
@@ -1003,7 +1003,7 @@ FLASHMEM bool websocket_claim_stream (websocket_t *websocket)
 //
 // Process connection handshake
 //
-FLASHMEM static err_t http_recv (void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err)
+FLASHMEM static err_t http_recv (void *arg, struct altcp_pcb *pcb, struct pbuf *p, err_t err)
 {
     static uint32_t ptr = 0;
 
@@ -1014,7 +1014,7 @@ FLASHMEM static err_t http_recv (void *arg, struct tcp_pcb *pcb, struct pbuf *p,
     if(err != ERR_OK || p == NULL || session == NULL) {
 
         if (p != NULL) {
-            tcp_recved(pcb, p->tot_len);
+            altcp_recved(pcb, p->tot_len);
             pbuf_free(p);
         }
 
@@ -1059,7 +1059,7 @@ FLASHMEM static err_t http_recv (void *arg, struct tcp_pcb *pcb, struct pbuf *p,
         }
     }
 
-    tcp_recved(session->pcb, p->tot_len);
+    altcp_recved(session->pcb, p->tot_len);
     pbuf_free(p);
 
     session->http_request[ptr] = '\0';
@@ -1188,7 +1188,7 @@ FLASHMEM static err_t http_recv (void *arg, struct tcp_pcb *pcb, struct pbuf *p,
 
         if(session->state == WsState_Connected) {
 
-            tcp_recv(pcb, websocket_recv);
+            altcp_recv(pcb, websocket_recv);
 
             if(websocket.on_client_connect)
                 websocket.on_client_connect(session);
@@ -1214,7 +1214,7 @@ FLASHMEM static err_t http_recv (void *arg, struct tcp_pcb *pcb, struct pbuf *p,
     return ERR_OK;
 }
 
-FLASHMEM static err_t websocketd_accept (void *arg, struct tcp_pcb *pcb, err_t err)
+FLASHMEM static err_t websocketd_accept (void *arg, struct altcp_pcb *pcb, err_t err)
 {
     ws_sessiondata_t *session = NULL;
 
@@ -1238,7 +1238,7 @@ FLASHMEM static err_t websocketd_accept (void *arg, struct tcp_pcb *pcb, err_t e
 /*
         websocket_state_free(session);
 
-        tcp_abort(session->pcb);
+        altcp_abort(session->pcb);
 
         ws_server.link_lost = false;
 */
@@ -1250,16 +1250,16 @@ FLASHMEM static err_t websocketd_accept (void *arg, struct tcp_pcb *pcb, err_t e
     session->pcb = pcb;
     session->ftype = wshdr_txt;
 
-    tcp_accepted(pcb);
-    tcp_setprio(pcb, WEBSOCKETD_TCP_PRIO);
-    tcp_arg(pcb, session);
-    tcp_recv(pcb, http_recv);
-    tcp_err(pcb, websocket_err);
-    tcp_poll(pcb, websocket_poll, WEBSOCKETD_POLL_INTERVAL);
-    tcp_sent(pcb, websocket_sent);
+    altcp_setprio(pcb, WEBSOCKETD_TCP_PRIO);
+    altcp_arg(pcb, session);
+    altcp_recv(pcb, http_recv);
+    altcp_err(pcb, websocket_err);
+    altcp_poll(pcb, websocket_poll, WEBSOCKETD_POLL_INTERVAL);
+    altcp_sent(pcb, websocket_sent);
 #if LWIP_TCP_KEEPALIVE
 //??    pcb->keep_idle = pcb->keep_intvl = 3000;
-    ip_set_option(pcb, SOF_KEEPALIVE);
+//    ip_set_option(pcb, SOF_KEEPALIVE);
+    altcp_keepalive_enable(pcb, 0, 0, 0);
 #endif
 
     return ERR_OK;
@@ -1274,12 +1274,12 @@ FLASHMEM static void websocket_ping (ws_sessiondata_t *session)
     if(session->pingCount > 3)
         session->state = WsState_Closing;
     else if(session->state != WsState_Closing && (xTaskGetTickCount() - session->lastSendTime) > (3 * configTICK_RATE_HZ)) {
-        if(tcp_sndbuf(session->pcb) > 4) {
+        if(altcp_sndbuf(session->pcb) > 4) {
             txbuf[0] = wshdr_ping.token;
             txbuf[1] = 2;
             strcpy((char *)&txbuf[2], "Hi");
-            tcp_write(session->pcb, txbuf, 4, TCP_WRITE_FLAG_COPY);
-            tcp_output(session->pcb);
+            altcp_write(session->pcb, txbuf, 4, TCP_WRITE_FLAG_COPY);
+            altcp_output(session->pcb);
             session->lastSendTime = xTaskGetTickCount();
             session->pingCount++;
         }
@@ -1296,7 +1296,7 @@ FLASHMEM static void websocket_stream_handler (ws_sessiondata_t *session)
         return;
 
 #if LWIP_TCP_KEEPALIVE
-    if(session->pcb->keep_cnt == session->pcb->keep_cnt_sent) {
+    if(altcp_is_dead(session->pcb)) {
         websocket_close_conn(session, session->pcb);
         return;
     }
@@ -1327,7 +1327,7 @@ FLASHMEM static void websocket_stream_handler (ws_sessiondata_t *session)
         }
 
         if(taken)
-            tcp_recved(session->pcb, taken);
+            altcp_recved(session->pcb, taken);
 
         if(q == NULL) {
             pbuf_free(session->packet.p);
@@ -1340,13 +1340,13 @@ FLASHMEM static void websocket_stream_handler (ws_sessiondata_t *session)
     }
 
     // 2. Process output stream
-    if((len = streamTxCount()) && tcp_sndbuf(session->pcb) > 4) {
+    if((len = streamTxCount()) && altcp_sndbuf(session->pcb) > 4) {
 
         int16_t c;
         uint_fast16_t idx = 0;
 
-        if(len > tcp_sndbuf(session->pcb) - 4)
-            len = tcp_sndbuf(session->pcb) - 4;
+        if(len > altcp_sndbuf(session->pcb) - 4)
+            len = altcp_sndbuf(session->pcb) - 4;
 
         txbuf[idx++] = session->ftype.token;
         txbuf[idx++] = len < 126 ? len : 126;
@@ -1371,8 +1371,8 @@ FLASHMEM static void websocket_stream_handler (ws_sessiondata_t *session)
     DEBUG_PRINT("\r\n");
 #endif
 
-        tcp_write(session->pcb, txbuf, (u16_t)idx, TCP_WRITE_FLAG_COPY);
-        tcp_output(session->pcb);
+        altcp_write(session->pcb, txbuf, (u16_t)idx, TCP_WRITE_FLAG_COPY);
+        altcp_output(session->pcb);
 
         session->lastSendTime = xTaskGetTickCount();
     }
@@ -1416,13 +1416,13 @@ FLASHMEM void websocketd_stop (void)
         client = &clients[--idx];
 
         if(client->pcb != NULL) {
-            tcp_arg(client->pcb, NULL);
-            tcp_recv(client->pcb, NULL);
-            tcp_sent(client->pcb, NULL);
-            tcp_err(client->pcb, NULL);
-            tcp_poll(client->pcb, NULL, 0);
+            altcp_arg(client->pcb, NULL);
+            altcp_recv(client->pcb, NULL);
+            altcp_sent(client->pcb, NULL);
+            altcp_err(client->pcb, NULL);
+            altcp_poll(client->pcb, NULL, 0);
 
-            tcp_abort(client->pcb);
+            altcp_abort(client->pcb);
 
             client->pcb = NULL;
         }
@@ -1432,7 +1432,7 @@ FLASHMEM void websocketd_stop (void)
     } while(idx);
 
     if(ws_server.pcb != NULL)
-        tcp_close(ws_server.pcb);
+        altcp_close(ws_server.pcb);
 }
 
 FLASHMEM static void onNetworkEvent (const char *interface, network_status_t status)
@@ -1443,33 +1443,65 @@ FLASHMEM static void onNetworkEvent (const char *interface, network_status_t sta
     on_network_event(interface, status);
 }
 
-FLASHMEM bool websocketd_init (uint16_t port)
+FLASHMEM static err_t websocketd_init_pcb (struct altcp_pcb *pcb, u16_t port)
 {
     static io_stream_details_t streams = {
         .n_streams = 1, //sizeof(ws_streams) / sizeof(ws_stream_properties_t),
         .streams = &ws_streams[0].prop,
     };
 
+    err_t err = ERR_USE;
+
+    ws_server.port = port;
+    ws_server.link_lost = false;
+
+    if(pcb && (err = altcp_bind(pcb, IP_ANY_TYPE, port)) == ERR_OK) {
+
+        ws_server.pcb = altcp_listen(pcb);
+        altcp_accept(ws_server.pcb, websocketd_accept);
+        stream_register_streams(&streams);
+
+        on_network_event = networking.event;
+        networking.event = onNetworkEvent;
+    }
+
+    return err;
+}
+
+FLASHMEM bool websocketd_init (uint16_t port)
+{
     err_t err = ERR_VAL;
 
     if((rx_mux = xSemaphoreCreateMutex())) {
      
-        struct tcp_pcb *pcb = tcp_new();
+        struct altcp_pcb *pcb = altcp_tcp_new_ip_type(IPADDR_TYPE_ANY);
+        LWIP_ASSERT("websocketd_init: tcp_new failed", pcb != NULL);
 
-        ws_server.port = port;
-        ws_server.link_lost = false;
-
-        if((err = tcp_bind(pcb, IP_ADDR_ANY, port)) == ERR_OK) {
-            ws_server.pcb = tcp_listen(pcb);
-            tcp_accept(ws_server.pcb, websocketd_accept);
-            stream_register_streams(&streams);
-
-            on_network_event = networking.event;
-            networking.event = onNetworkEvent;
-        }
+        err = websocketd_init_pcb(pcb, port);
     }
 
     return err == ERR_OK;
 }
+
+#if HTTPD_ENABLE_HTTPS
+/**
+* @ingroup httpd
+* Initialize the httpd: set up a listening PCB and bind it to the defined port.
+* Also set up TLS connection handling (HTTPS).
+*/
+FLASHMEM bool websocketd_inits (struct altcp_tls_config *conf, uint16_t port)
+{
+    err_t err = ERR_VAL;
+#if LWIP_ALTCP_TLS
+    struct altcp_pcb *pcb_tls = altcp_tls_new(conf, IPADDR_TYPE_ANY);
+    LWIP_ASSERT("websocketd_init: altcp_tls_new failed", pcb_tls != NULL);
+    err = websocketd_init_pcb(pcb_tls, port);
+#else /* LWIP_ALTCP_TLS */
+    LWIP_UNUSED_ARG(conf);
+#endif /* LWIP_ALTCP_TLS */
+
+    return err == ERR_OK;
+}
+#endif /* HTTPD_ENABLE_HTTPS */
 
 #endif // WEBSOCKET_ENABLE

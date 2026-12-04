@@ -1,7 +1,7 @@
 //
 // websocketd.h - lwIP websocket daemon implementation
 //
-// v2.9 / 2026-03-30 / Io Engineering / Terje
+// v3.0 / 2026-11-15 / Io Engineering / Terje
 //
 
 /*
@@ -61,3 +61,8 @@ bool websocket_send_frame (websocket_t *websocket, const void *data, size_t size
 bool websocket_broadcast_frame (const void *data, size_t size, bool is_binary);
 bool websocket_set_stream_flags (websocket_t *session, io_stream_state_t stream_flags);
 bool websocket_claim_stream (websocket_t *session);
+
+#if HTTPD_ENABLE_HTTPS
+struct altcp_tls_config;
+bool websocketd_inits (struct altcp_tls_config *conf, uint16_t port);
+#endif

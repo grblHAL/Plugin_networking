@@ -32,63 +32,70 @@
 #ifndef __LWIPOPTS_H__
 #define __LWIPOPTS_H__
 
-#define SYS_LIGHTWEIGHT_PROT 0
+#include <stdint.h>
+
+extern void networking_set_rtc (uint32_t sec, uint32_t us);
+
+#define SNTP_SERVER_DNS             1
+#define LWIP_DHCP_MAX_NTP_SERVERS   1
+#define SNTP_SET_SYSTEM_TIME_NTP(sec, us) networking_set_rtc(sec, us)
+
+#define SYS_LIGHTWEIGHT_PROT        0
 
 /* Prevent having to link sys_arch.c (we don't test the API layers in unit tests) */
-#define NO_SYS 1
-#define MEM_ALIGNMENT 4
-#define LWIP_RAW 1
-#define LWIP_NETCONN 0
-#define LWIP_SOCKET 0
-#define LWIP_DHCP 1
-#define LWIP_DNS 1
-#define LWIP_ICMP 1
-#define LWIP_UDP 1
-#define LWIP_TCP 1
+#define NO_SYS                      1
 #ifndef MEM_SIZE
-#define MEM_SIZE (16*1024)
+#define MEM_SIZE                    (16*1024)
 #endif
 #ifndef MEM_NUM_PBUF
-#define MEM_NUM_PBUF 24
+#define MEM_NUM_PBUF                24
 #endif
 #ifndef MEM_NUM_TCP_PCB
-#define MEM_NUM_TCP_PCB 8
+#define MEM_NUM_TCP_PCB             8
 #endif
 #ifndef PBUF_POOL_SIZE
-#define PBUF_POOL_SIZE 24
+#define PBUF_POOL_SIZE              24
 #endif
+#define MEM_ALIGNMENT               4
+#define LWIP_RAW                    1
+#define LWIP_NETCONN                0
+#define LWIP_SOCKET                 0
+#define LWIP_DHCP                   1
+#define LWIP_DNS                    1
+#define LWIP_ICMP                   1
+#define LWIP_UDP                    1
+#define LWIP_TCP                    1
+#define LWIP_NETIF_HOSTNAME         1
+#define MEMP_NUM_TCP_SEG            32
+//#define TCP_WND                     32768
+#define LWIP_NETIF_LINK_CALLBACK    1
+#define LWIP_NETIF_STATUS_CALLBACK  1
+#define TCP_MSS                     1460
+#define TCP_SND_BUF                 (4 * TCP_MSS)
+#define TCP_SND_QUEUELEN            ((4 * (TCP_SND_BUF) + (TCP_MSS - 1)) / (TCP_MSS))
 
 // disable ACD to avoid build errors
 // http://lwip.100.n7.nabble.com/Build-issue-if-LWIP-DHCP-is-set-to-0-td33280.html
-#define LWIP_DHCP_DOES_ACD_CHECK 0
+#define LWIP_DHCP_DOES_ACD_CHECK    0
 
-#define ETH_PAD_SIZE 0
-#define LWIP_IP_ACCEPT_UDP_PORT(p) ((p) == PP_NTOHS(67))
+#define ETH_PAD_SIZE                0
+//#define LWIP_IP_ACCEPT_UDP_PORT(p)  ((p) == PP_NTOHS(67))
 
-#define LWIP_NETIF_LINK_CALLBACK 1
-#define LWIP_NETIF_STATUS_CALLBACK 1
-#ifndef TCP_MSS
-#define TCP_MSS (1500 /*mtu*/ - 20 /*iphdr*/ - 20 /*tcphhr*/)
-#endif
-#ifndef TCP_SND_BUF
-#define TCP_SND_BUF (4 * TCP_MSS)
-#endif
-
-#define LWIP_HTTPD_CGI 0
-#define LWIP_HTTPD_SSI 0
-#define LWIP_HTTPD_SSI_INCLUDE_TAG 0
+#define LWIP_HTTPD_CGI              0
+#define LWIP_HTTPD_SSI              0
+#define LWIP_HTTPD_SSI_INCLUDE_TAG  0
 
 #define LWIP_RAND_WIZ() ((u32_t)rand())
 
 #if 0
 #define LWIP_DEBUG
-#define TCP_DEBUG LWIP_DBG_OFF
-#define ETHARP_DEBUG LWIP_DBG_OFF
-#define PBUF_DEBUG LWIP_DBG_OFF
-#define IP_DEBUG LWIP_DBG_OFF
-#define TCPIP_DEBUG LWIP_DBG_OFF
-#define DHCP_DEBUG LWIP_DBG_OFF
-#define UDP_DEBUG LWIP_DBG_OFF
+#define TCP_DEBUG LWIP_             DBG_OFF
+#define ETHARP_DEBUG                LWIP_DBG_OFF
+#define PBUF_DEBUG                  LWIP_DBG_OFF
+#define IP_DEBUG                    LWIP_DBG_OFF
+#define TCPIP_DEBUG                 LWIP_DBG_OFF
+#define DHCP_DEBUG                  LWIP_DBG_OFF
+#define UDP_DEBUG                   LWIP_DBG_OFF
 #endif
 
 #endif /* __LWIPOPTS_H__ */

@@ -577,7 +577,7 @@ FLASHMEM void http_set_allowed_methods (const char *methods)
  */
 FLASHMEM static void http_state_free (http_state_t *hs)
 {
-    if (hs != NULL) {
+    if(hs) {
         if(hs->request.on_request_completed)
             hs->request.on_request_completed(hs->request.private_data);
         http_state_eof(hs);
@@ -588,12 +588,12 @@ FLASHMEM static void http_state_free (http_state_t *hs)
 
 FLASHMEM ip_addr_t http_get_remote_ip (http_request_t *request)
 {
-    return request ? request->handle->pcb->remote_ip : (ip_addr_t){0};
+    return request ? *altcp_get_ip(request->handle->pcb, false) : (ip_addr_t){0};
 }
 
 FLASHMEM uint16_t http_get_remote_port (http_request_t *request)
 {
-    return request ? request->handle->pcb->remote_port : 0;
+    return request ? altcp_get_port(request->handle->pcb, false) : 0;
 }
 
 FLASHMEM const char *http_get_uri (http_request_t *request)
@@ -756,18 +756,16 @@ FLASHMEM static err_t http_close_or_abort_conn (struct altcp_pcb *pcb, http_stat
     if (abort_conn) {
         altcp_poll(pcb, NULL, 0);
         altcp_arg(pcb, NULL);
-        if (hs)
-            http_state_free(hs);
+        http_state_free(hs);
         altcp_abort(pcb);
 
         return ERR_ABRT;
     }
 
     if (altcp_close(pcb) == ERR_OK) {
-        altcp_poll(pcb, NULL, 0);
-        altcp_arg(pcb, NULL);
-        if (hs)
-            http_state_free(hs);
+//        altcp_poll(pcb, NULL, 0);
+//        altcp_arg(pcb, NULL);
+        http_state_free(hs);
     } else if(hs) /* error closing, try again later in poll */
         hs->retries = HTTPD_MAX_RETRIES;
 
@@ -1905,7 +1903,7 @@ FLASHMEM static err_t http_process_request (http_state_t *hs, const char *uri)
             *params = '?';
     }
 
-    hs->request.server_ip = hs->pcb->local_ip;
+    hs->request.server_ip = *altcp_get_ip(hs->pcb, true);
 
     switch(hs->method) {
 
@@ -2141,8 +2139,7 @@ FLASHMEM static void http_err (void *arg, err_t err)
 
     LWIP_DEBUGF(HTTPD_DEBUG, ("http_err: %s", lwip_strerr(err)));
 
-    if (hs != NULL)
-        http_state_free(hs);
+    http_state_free(hs);
 }
 
 /**
@@ -2395,15 +2392,18 @@ FLASHMEM bool httpd_init (uint16_t port)
 * Initialize the httpd: set up a listening PCB and bind it to the defined port.
 * Also set up TLS connection handling (HTTPS).
 */
-FLASHMEM void httpd_inits (struct altcp_tls_config *conf)
+FLASHMEM bool httpd_inits (struct altcp_tls_config *conf, uint16_t port)
 {
+    err_t err = ERR_VAL;
 #if LWIP_ALTCP_TLS
     struct altcp_pcb *pcb_tls = altcp_tls_new(conf, IPADDR_TYPE_ANY);
     LWIP_ASSERT("httpd_init: altcp_tls_new failed", pcb_tls != NULL);
-    httpd_init_pcb(pcb_tls, HTTPD_SERVER_PORT_HTTPS);
+    err = httpd_init_pcb(pcb_tls, port);
 #else /* LWIP_ALTCP_TLS */
     LWIP_UNUSED_ARG(conf);
 #endif /* LWIP_ALTCP_TLS */
+
+    return err == ERR_OK;
 }
 #endif /* HTTPD_ENABLE_HTTPS */
 

@@ -1,7 +1,7 @@
 //
 // networking.h - some shared networking code
 //
-// v2.1 / 2026-01-24 / Io Engineering / Terje
+// v2.3 / 2026-11-15 / Io Engineering / Terje
 //
 
 /*
@@ -42,6 +42,8 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #if ETHERNET_ENABLE || WIFI_ENABLE
 
+#include <stdint.h>
+
 //*****************************************************************************
 //
 // lwIP Options
@@ -49,6 +51,35 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 //*****************************************************************************
 
 #include "lwipopts.h"
+
+//*****************************************************************************
+//
+// Ensure that AUTOIP COOP option is configured correctly.
+//
+//*****************************************************************************
+
+#undef LWIP_DHCP_AUTOIP_COOP
+#define LWIP_DHCP_AUTOIP_COOP   ((LWIP_DHCP) && (LWIP_AUTOIP))
+
+//*****************************************************************************
+//
+// lwIP API Header Files
+//
+//*****************************************************************************
+
+#include "lwip/init.h"
+
+#include "lwip/api.h"
+#include "lwip/netifapi.h"
+#include "lwip/tcp.h"
+#include "lwip/altcp.h"
+#include "lwip/udp.h"
+#include "lwip/tcpip.h"
+#include "lwip/sockets.h"
+#include "lwip/mem.h"
+#include "lwip/stats.h"
+#include "lwip/def.h"
+#include "lwip/ip_addr.h"
 
 // If no OS increase TX buffer size to hold the largest message generated and then some.
 // The list settings $$ command is currently the big one.
@@ -64,11 +95,57 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #define TCP_SLOW_INTERVAL 500
 #endif
 
+#define MAKE_LWIP_VERSION(major, minor, revision) ((major) << 24 | (minor) << 16 | (revision) << 8)
+
 //*****************************************************************************
 
 #ifndef LINK_CHECK_INTERVAL
 #define LINK_CHECK_INTERVAL 200
 #endif
+
+#ifdef GRBL_ESP32
+#include "esp_netif_types.h"
+typedef esp_netif_t netif_t;
+#else
+typedef struct netif netif_t;
+#endif
+
+#if !LWIP_ALTCP
+#define altcp_keepalive_enable(pcb, a, b, c) ip_set_option(pcb, SOF_KEEPALIVE)
+#elif LWIP_VERSION < MAKE_LWIP_VERSION(2,1,3)
+#define altcp_keepalive_enable(pcb, a, b, c)
+#endif
+
+#if LWIP_ALTCP_TLS
+
+#include "lwip/altcp_tls.h"
+
+#if LWIP_ALTCP_TLS_MBEDTLS
+#include "mbedtls/ssl.h"
+#endif
+
+//#define altcp_is_dead(conn) (conn) && ((conn)->state) && ((struct tcp_pcb *)((conn)->state)->keep_cnt == ((struct tcp_pcb *)(conn)->state)->keep_cnt_sent)
+
+#define altcp_is_dead(conn) 0
+
+struct altcp_tls_config;
+
+typedef struct {
+    size_t size;
+    uint8_t data[1];
+} __attribute__ ((__packed__)) cert_file_t;
+
+#elif !LWIP_ALTCP
+
+#ifndef altcp_get_port
+#define altcp_get_port(pcb, local) ((local) ? ((pcb)->local_port) : ((pcb)->remote_port))
+#endif
+
+#if LWIP_TCP_KEEPALIVE
+#define altcp_is_dead(pcb) ((pcb)->keep_cnt == (pcb)->keep_cnt_sent)
+#endif
+
+#endif // LWIP_ALTCP_TLS
 
 #if TELNET_ENABLE
 #include "telnetd.h"
@@ -111,32 +188,6 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "modbus/client.h"
 #endif
 
-//*****************************************************************************
-//
-// Ensure that AUTOIP COOP option is configured correctly.
-//
-//*****************************************************************************
-#undef LWIP_DHCP_AUTOIP_COOP
-#define LWIP_DHCP_AUTOIP_COOP   ((LWIP_DHCP) && (LWIP_AUTOIP))
-
-//*****************************************************************************
-//
-// lwIP API Header Files
-//
-//*****************************************************************************
-#include <stdint.h>
-#include "lwip/api.h"
-#include "lwip/netifapi.h"
-#include "lwip/tcp.h"
-#include "lwip/altcp.h"
-#include "lwip/udp.h"
-#include "lwip/tcpip.h"
-#include "lwip/sockets.h"
-#include "lwip/mem.h"
-#include "lwip/stats.h"
-#include "lwip/def.h"
-#include "lwip/ip_addr.h"
-
 #if NO_SYS
 #include "lwip/sys.h"
 typedef uint32_t TickType_t;
@@ -168,10 +219,8 @@ typedef struct
 {
     uint16_t port;
     bool link_lost;
-    struct tcp_pcb *pcb;
+    struct altcp_pcb *pcb;
 } tcp_server_t;
-
-#pragma pack(push, 1)
 
 typedef union {
     uint16_t value;
@@ -182,9 +231,10 @@ typedef union {
                  ap_started        :1,
                  ap_scan_completed :1,
                  mqtt_connected    :1,
-                 unassigned        :10;
+                 rtc_set           :1,
+                 unassigned        :9;
     };
-} network_flags_t;
+} __attribute__ ((__packed__))  network_flags_t;
 
 typedef union {
     uint32_t value;
@@ -192,9 +242,7 @@ typedef union {
         network_flags_t changed;
         network_flags_t flags;
     };
-} network_status_t;
-
-#pragma pack(pop)
+}__attribute__ ((__packed__)) network_status_t;
 
 typedef void (*on_network_event_ptr)(const char *interface, network_status_t status);
 typedef network_info_t *(*networking_get_info)(const char *interface);
@@ -205,21 +253,37 @@ typedef struct {
     networking_get_info get_info;
 } networking_t;
 
+typedef struct {
+    network_settings_t cfg;
+    network_services_t services;
+    network_flags_t status;
+    char if_name[NETIF_NAMESIZE];
+    char ip[IP4ADDR_STRLEN_MAX];
+#if LWIP_ALTCP_TLS
+    struct altcp_tls_config *tls;
+#endif
+} netadapter_t;
+
 void networking_init (void);
 bool networking_ismemnull (void *data, size_t len);
 char *networking_mac_to_string (uint8_t mac[6]);
 bool networking_string_to_mac (char *s, uint8_t mac[6]);
+void networking_start_services (netif_t *netif, netadapter_t *adapter);
+void networking_stop_services (netif_t *netif, netadapter_t *adapter);
 bool bmac_eth_get (uint8_t mac[6]);
 bool bmac_wifi_get (uint8_t mac[6]);
 network_services_t networking_get_services_list (char *list);
 bool networking_enumerate_interfaces (networking_enumerate_interfaces_callback_ptr callback, void *data);
+#if LWIP_ALTCP_TLS
+cert_file_t *networking_get_certificate (const char *name);
+struct altcp_tls_config *networking_tls_config (void);
+#endif
 #if SNTP_ENABLE
 bool networking_start_sntp (network_settings_t *network);
 #endif
 #if MQTT_ENABLE
 void networking_make_mqtt_clientid (const char *mac, char *client_id);
 #endif
-
 extern networking_t networking;
 
 #endif // ETHERNET_ENABLE || WIFI_ENABLE

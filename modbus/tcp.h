@@ -22,7 +22,6 @@
 */
 
 #pragma once
-#pragma pack(push, 1)
 
 #include "grbl/modbus.h"
 
@@ -31,12 +30,10 @@ typedef struct {
     uint8_t uid;
     uint8_t code;
     uint8_t data[MODBUS_MAX_ADU_SIZE];
-} modbus_tcp_pdu_t;
+} __attribute__ ((__packed__)) modbus_tcp_pdu_t;
 
 typedef struct {
     uint16_t tid;
     uint16_t pid;
     modbus_tcp_pdu_t pdu;
-} modbus_tcp_adu_t;
-
-#pragma pack(pop)
+} __attribute__ ((__packed__)) modbus_tcp_adu_t;

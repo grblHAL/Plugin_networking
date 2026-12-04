@@ -51,13 +51,9 @@
 
 #include "lwip/init.h"
 #include "lwip/altcp.h"
+#include "lwip/apps/httpd_opts.h"
 #if LWIP_ALTCP
 #include "lwip/altcp_tcp.h"
-#endif
-#include "lwip/apps/httpd_opts.h"
-//#include "lwip/apps/fs.h"
-#if HTTPD_ENABLE_HTTPS
-#include "lwip/altcp_tls.h"
 #endif
 
 #include "grbl/vfs.h"
@@ -155,7 +151,7 @@ bool httpd_init (uint16_t port);
 
 #if HTTPD_ENABLE_HTTPS
 struct altcp_tls_config;
-void httpd_inits (struct altcp_tls_config *conf);
+bool httpd_inits (struct altcp_tls_config *conf, uint16_t port);
 #endif
 
 #ifdef __cplusplus

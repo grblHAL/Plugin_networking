@@ -67,7 +67,7 @@ typedef struct
     const io_stream_t *stream;
     uint32_t timeout;
     uint32_t timeoutMax;
-    struct tcp_pcb *pcb;
+    struct altcp_pcb *pcb;
     packet_chain_t packet;
     stream_rx_buffer_t rxbuf;
     stream_tx_buffer_t txbuf;
@@ -283,33 +283,33 @@ FLASHMEM static void telnet_err (void *arg, err_t err)
     streamClose(session);
 }
 
-FLASHMEM static err_t telnet_poll (void *arg, struct tcp_pcb *pcb)
+FLASHMEM static err_t telnet_poll (void *arg, struct altcp_pcb *pcb)
 {
     sessiondata_t *session = arg;
 
     if(!session)
-        tcp_close(pcb);
+        altcp_close(pcb);
     else {
         session->timeout++;
         if(session->timeoutMax && session->timeout > session->timeoutMax)
-            tcp_abort(pcb);
+            altcp_abort(pcb);
     }
 
     return ERR_OK;
 }
 
-FLASHMEM static void telnet_close_conn (sessiondata_t *session, struct tcp_pcb *pcb)
+FLASHMEM static void telnet_close_conn (sessiondata_t *session, struct altcp_pcb *pcb)
 {
     telnet_state_free(session);
 
-    tcp_arg(pcb, NULL);
-    tcp_recv(pcb, NULL);
-    tcp_sent(pcb, NULL);
-    tcp_err(pcb, NULL);
-    tcp_poll(pcb, NULL, 1);
+    altcp_arg(pcb, NULL);
+    altcp_recv(pcb, NULL);
+    altcp_sent(pcb, NULL);
+    altcp_err(pcb, NULL);
+    altcp_poll(pcb, NULL, 1);
 
-    if (tcp_close(pcb) != ERR_OK)
-        tcp_poll(pcb, telnet_poll, TELNETD_POLL_INTERVAL);
+    if(altcp_close(pcb) != ERR_OK)
+        altcp_poll(pcb, telnet_poll, TELNETD_POLL_INTERVAL);
 
     session->pcb = NULL;
 
@@ -320,14 +320,14 @@ FLASHMEM static void telnet_close_conn (sessiondata_t *session, struct tcp_pcb *
 //
 // Queue incoming packet for processing
 //
-FLASHMEM static err_t telnet_recv (void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err)
+FLASHMEM static err_t telnet_recv (void *arg, struct altcp_pcb *pcb, struct pbuf *p, err_t err)
 {
     sessiondata_t *session = arg;
 
     if(err != ERR_OK || p == NULL || session == NULL) {
 
         if (p != NULL) {
-            tcp_recved(pcb, p->tot_len);
+            altcp_recved(pcb, p->tot_len);
             pbuf_free(p);
         }
 
@@ -371,7 +371,7 @@ FLASHMEM static err_t telnet_recv (void *arg, struct tcp_pcb *pcb, struct pbuf *
         }
 
         if(taken)
-            tcp_recved(session->pcb, taken);
+            altcp_recved(session->pcb, taken);
 
         if(q == NULL) {
             pbuf_free(p);
@@ -388,7 +388,7 @@ FLASHMEM static err_t telnet_recv (void *arg, struct tcp_pcb *pcb, struct pbuf *
     return ERR_OK;
 }
 
-FLASHMEM static err_t telnet_sent (void *arg, struct tcp_pcb *pcb, u16_t ui16len)
+FLASHMEM static err_t telnet_sent (void *arg, struct altcp_pcb *pcb, u16_t ui16len)
 {
     sessiondata_t *session = arg;
 
@@ -399,7 +399,7 @@ FLASHMEM static err_t telnet_sent (void *arg, struct tcp_pcb *pcb, u16_t ui16len
     return ERR_OK;
 }
 
-FLASHMEM static err_t telnet_accept (void *arg, struct tcp_pcb *pcb, err_t err)
+FLASHMEM static err_t telnet_accept (void *arg, struct altcp_pcb *pcb, err_t err)
 {
     PROGMEM static const io_stream_t telnet_stream = {
         .type = StreamType_Telnet,
@@ -429,7 +429,7 @@ FLASHMEM static err_t telnet_accept (void *arg, struct tcp_pcb *pcb, err_t err)
     if(telnet_server.link_lost) {
         // Link was previously lost, abort current connection
 
-        tcp_abort(session->pcb);
+        altcp_abort(session->pcb);
 
         telnet_state_free(session);
 
@@ -444,16 +444,15 @@ FLASHMEM static err_t telnet_accept (void *arg, struct tcp_pcb *pcb, err_t err)
 
     session->pcb = pcb;
 
-    tcp_accepted(pcb);
-    tcp_setprio(pcb, TELNETD_TCP_PRIO);
-    tcp_recv(pcb, telnet_recv);
-    tcp_err(pcb, telnet_err);
-    tcp_poll(pcb, telnet_poll, TELNETD_POLL_INTERVAL);
-    tcp_sent(pcb, telnet_sent);
-    tcp_arg(pcb, &streamSession);
+    altcp_setprio(pcb, TELNETD_TCP_PRIO);
+    altcp_recv(pcb, telnet_recv);
+    altcp_err(pcb, telnet_err);
+    altcp_poll(pcb, telnet_poll, TELNETD_POLL_INTERVAL);
+    altcp_sent(pcb, telnet_sent);
+    altcp_arg(pcb, &streamSession);
 #if LWIP_TCP_KEEPALIVE
 //??    pcb->keep_idle = pcb->keep_intvl = 3000;
-    ip_set_option(pcb, SOF_KEEPALIVE);
+    altcp_keepalive_enable(pcb, 0, 0, 0);
 #endif
 
     // Switch I/O stream to Telnet connection
@@ -475,7 +474,7 @@ FLASHMEM void telnet_stream_handler (sessiondata_t *session)
         return;
 
 #if LWIP_TCP_KEEPALIVE
-    if(session->pcb->keep_cnt == session->pcb->keep_cnt_sent) {
+    if(altcp_is_dead(session->pcb)) {
         telnet_close_conn(session, session->pcb);
         return;
     }
@@ -507,7 +506,7 @@ FLASHMEM void telnet_stream_handler (sessiondata_t *session)
         }
 
         if(taken)
-            tcp_recved(session->pcb, taken);
+            altcp_recved(session->pcb, taken);
 
         if(q == NULL) {
             pbuf_free(session->packet.p);
@@ -540,15 +539,15 @@ FLASHMEM void telnet_stream_handler (sessiondata_t *session)
         len = tx_len;
 
         do {
-            if((err = tcp_write(session->pcb, txbuf, (u16_t)len, TCP_WRITE_FLAG_COPY)) == ERR_MEM)
-                len = tcp_sndqueuelen(session->pcb) >= TCP_SND_QUEUELEN ? 1 : len / 2;
+            if((err = altcp_write(session->pcb, txbuf, (u16_t)len, TCP_WRITE_FLAG_COPY)) == ERR_MEM)
+                len = altcp_sndqueuelen(session->pcb) >= TCP_SND_QUEUELEN ? 1 : len / 2;
         } while(err == ERR_MEM && len > 1);
 
         if(err == ERR_OK) {
             if(tx_len != len)
                 memmove(txbuf, &txbuf[len + 1], tx_len - len);
             tx_len -= len;
-            tcp_output(session->pcb);
+            altcp_output(session->pcb);
             session->lastSendTime = xTaskGetTickCount();
         }
     }
@@ -570,13 +569,13 @@ FLASHMEM void telnetd_stop (void)
 
         if(streamSession.pcb != NULL) {
 
-            tcp_arg(streamSession.pcb, NULL);
-            tcp_recv(streamSession.pcb, NULL);
-            tcp_sent(streamSession.pcb, NULL);
-            tcp_err(streamSession.pcb, NULL);
-            tcp_poll(streamSession.pcb, NULL, 1);
+            altcp_arg(streamSession.pcb, NULL);
+            altcp_recv(streamSession.pcb, NULL);
+            altcp_sent(streamSession.pcb, NULL);
+            altcp_err(streamSession.pcb, NULL);
+            altcp_poll(streamSession.pcb, NULL, 1);
 
-            tcp_abort(streamSession.pcb);
+            altcp_abort(streamSession.pcb);
 
             // Switch grbl I/O stream back to default
             streamClose(&streamSession);
@@ -584,7 +583,7 @@ FLASHMEM void telnetd_stop (void)
 
         telnet_state_free(&streamSession);
 
-        tcp_close(telnet_server.pcb);
+        altcp_close(telnet_server.pcb);
 
         telnet_server.pcb = NULL;
     }
@@ -598,29 +597,55 @@ FLASHMEM static void onNetworkEvent (const char *interface, network_status_t sta
     on_network_event(interface, status);
 }
 
+FLASHMEM static err_t telnetd_init_pcb (struct altcp_pcb *pcb, u16_t port)
+{
+    err_t err = ERR_USE;
+
+    telnet_server.port = port;
+
+    if(pcb && (err = altcp_bind(pcb, IP_ANY_TYPE, port)) == ERR_OK) {
+
+        on_network_event = networking.event;
+        networking.event = onNetworkEvent;
+
+        telnet_server.pcb = altcp_listen(pcb);
+
+        altcp_arg(telnet_server.pcb, &streamSession);
+        altcp_accept(telnet_server.pcb, telnet_accept);
+    }
+
+    return err;
+}
+
 FLASHMEM bool telnetd_init (uint16_t port)
 {
     err_t err = ERR_VAL;
 
     if((rx_mux = xSemaphoreCreateMutex())) {
-
-        struct tcp_pcb *pcb = tcp_new();
-
-        telnet_server.port = port;
-
-        if((err = tcp_bind(pcb, IP_ADDR_ANY, port)) == ERR_OK) {
-
-            on_network_event = networking.event;
-            networking.event = onNetworkEvent;
-
-            telnet_server.pcb = tcp_listen(pcb);
-
-            tcp_arg(telnet_server.pcb, &streamSession);
-            tcp_accept(telnet_server.pcb, telnet_accept);
-        }
+        struct altcp_pcb *pcb = altcp_tcp_new_ip_type(IPADDR_TYPE_ANY);
+        err = telnetd_init_pcb(pcb, port);
     }
 
     return err == ERR_OK;
 }
 
-#endif //  TELNET_ENABLE
+#if TELNET_ENABLE_TELNETS
+
+FLASHMEM bool telnetd_inits (struct altcp_tls_config *conf, uint16_t port)
+{
+    err_t err = ERR_VAL;
+#if LWIP_ALTCP_TLS
+    struct altcp_pcb *pcb_tls = altcp_tls_new(conf, IPADDR_TYPE_ANY);
+    LWIP_ASSERT("telnetd_inits: altcp_tls_new failed", pcb_tls != NULL);
+    err = telnetd_init_pcb(pcb_tls, port);
+#else /* LWIP_ALTCP_TLS */
+    LWIP_UNUSED_ARG(conf);
+#endif /* LWIP_ALTCP_TLS */
+
+    return err == ERR_OK;
+}
+
+#endif //  TELNET_ENABLE_TELNETS
+
+#endif
+

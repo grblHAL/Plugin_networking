@@ -1,7 +1,7 @@
 //
 // networking.c - some shared networking code
 //
-// v2.2 / 2026-07-29 / Io Engineering / Terje
+// v2.3 / 2026-11-15 / Io Engineering / Terje
 //
 
 /*
@@ -42,6 +42,10 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <stdio.h>
 #include <string.h>
+
+#ifndef MDNS_TTL
+#define MDNS_TTL , 32
+#endif
 
 typedef struct net_if {
     struct net_if *next;
@@ -191,10 +195,14 @@ FLASHMEM static bool if_enumerate (network_info_t *info, network_flags_t flags, 
 {
     if(flags.interface_up) {
 
-        char buf[100];
+        char buf[110];
         bool add_sep = false;
 
         sprintf(buf, "IF=%s IP=%s MAC=%s", info->interface, info->status.ip, info->mac);
+
+#if LWIP_ALTCP_TLS
+        sprintf(strchr(buf, '\0'), " TLS=%d", info->tls);
+#endif
 
         if(info->status.services.mask) {
             strcat(buf, " Listening=");
@@ -424,7 +432,201 @@ __attribute__((weak)) bool bmac_wifi_get (uint8_t mac[6])
     return false;
 }
 
+#if MDNS_ENABLE
+
+FLASHMEM static void mdns_device_info (struct mdns_service *service, void *txt_userdata)
+{
+    char build[20] = "build=";
+
+    strcat(build, uitoa(GRBL_BUILD));
+    mdns_resp_add_service_txtitem(service, "model=grblHAL", 13);
+    mdns_resp_add_service_txtitem(service, (char *)txt_userdata, strlen((char *)txt_userdata));
+    mdns_resp_add_service_txtitem(service, build, strlen(build));
+}
+
+FLASHMEM static void mdns_service_info (struct mdns_service *service, void *txt_userdata)
+{
+    if(txt_userdata)
+        mdns_resp_add_service_txtitem(service, (char *)txt_userdata, strlen((char *)txt_userdata));
+}
+
+#endif
+
+void networking_start_services (netif_t *netif, netadapter_t *adapter)
+{
+    if(adapter->cfg.telnet_port == 0)
+        adapter->cfg.telnet_port = NETWORK_TELNET_PORT;
+    if(adapter->cfg.websocket_port == 0)
+        adapter->cfg.websocket_port = NETWORK_WEBSOCKET_PORT;
+    if(adapter->cfg.http_port == 0)
+        adapter->cfg.http_port = NETWORK_HTTP_PORT;
+    if(adapter->cfg.ftp_port == 0)
+        adapter->cfg.ftp_port = NETWORK_FTP_PORT;
+#if MQTT_ENABLE
+    if(adapter->cfg.mqtt.port == 0)
+        adapter->cfg.mqtt.port = NETWORK_MQTT_PORT;
+#endif
+
+#if TELNET_ENABLE
+    if(adapter->cfg.services.telnet && !adapter->services.telnet)
+        adapter->services.telnet =  telnetd_init(adapter->cfg.telnet_port);
+#endif
+
+#if FTP_ENABLE
+    if(adapter->cfg.services.ftp && !adapter->services.ftp) {
+#if FTP_ENABLE_FTPS
+        if(adapter->tls)
+            adapter->services.ftp = ftpd_inits(adapter->tls, adapter->cfg.ftp_port);
+        else
+            adapter->services.ftp = ftpd_init((adapter->cfg.ftp_port = 21));
+#else
+        adapter->services.ftp = ftpd_init(adapter->cfg.ftp_port);
+#endif
+    }
+#endif
+
+#if HTTP_ENABLE
+    if(adapter->cfg.services.http && !adapter->services.http) {
+  #if HTTPD_ENABLE_HTTPS
+        if(adapter->tls)
+            adapter->services.http = httpd_inits(adapter->tls, adapter->cfg.http_port);
+        else
+            adapter->services.http = httpd_init((adapter->cfg.http_port = 80));
+  #else
+        adapter->services.http = httpd_init(adapter->cfg.http_port);
+  #endif
+  #if WEBDAV_ENABLE
+        if(adapter->cfg.services.webdav && !adapter->services.webdav)
+            adapter->services.webdav = webdav_init();
+  #endif
+  #if SSDP_ENABLE
+        if(adapter->cfg.services.ssdp && !adapter->services.ssdp)
+            adapter->services.ssdp = ssdp_init(networking.get_info(adapter->if_name));
+  #endif
+    }
+#endif
+
+#if WEBSOCKET_ENABLE
+    if(adapter->cfg.services.websocket && !adapter->services.websocket) {
+        if(adapter->services.http && adapter->cfg.websocket_port == adapter->cfg.http_port)
+            adapter->cfg.websocket_port++;
+  #if HTTPD_ENABLE_HTTPS
+        if(adapter->tls)
+            adapter->services.websocket = websocketd_inits(adapter->tls, adapter->cfg.websocket_port);
+        else
+            adapter->services.websocket = websocketd_init((adapter->cfg.websocket_port = 81));
+  #else
+        adapter->services.websocket = websocketd_init(adapter->cfg.websocket_port);
+  #endif
+    }
+#endif
+
+#if MDNS_ENABLE
+
+  #ifdef GRBL_ESP32
+
+    if(*network.hostname && network.services.mdns && !services.mdns) {
+        if((services.mdns = mdns_init() == ESP_OK)) {
+
+            mdns_hostname_set(adapter->cfg.hostname);
+            mdns_instance_name_set(adapter->cfg.hostname);
+
+            mdns_txt_item_t device_info[3] = {
+                { .key = "version", .value = GRBL_VERSION},
+                { .key = "build", .value = NULL},
+                { .key = "model", .value = "grblHAL"}
+            };
+            device_info[1].value = uitoa(GRBL_BUILD);
+            mdns_service_add(NULL, "_device-info", "_tcp", 1, device_info, 3); // ESP-IDF does not allow port 0?
+
+            if(services.http)
+                mdns_service_add(NULL, "_http", "_tcp", network.http_port, &(mdns_txt_item_t){ .key = "path", .value = "/" }, 1);
+            if(services.webdav)
+                mdns_service_add(NULL, "_webdav", "_tcp", network.http_port, &(mdns_txt_item_t){ .key = "path", .value = "/" }, 1);
+            if(services.ftp)
+                mdns_service_add(NULL, "_ftp", "_tcp", network.ftp_port, &(mdns_txt_item_t){ .key = "path", .value = "/" }, 1);
+            if(services.websocket)
+                mdns_service_add(NULL, "_websocket", "_tcp", network.websocket_port, NULL, 0);
+            if(services.telnet)
+                mdns_service_add(NULL, "_telnet", "_tcp", network.telnet_port, NULL, 0);
+        }
+    }
+
+  #else
+
+    if(*adapter->cfg.hostname && adapter->cfg.services.mdns && !adapter->services.mdns) {
+
+        mdns_resp_init();
+
+        if((adapter->services.mdns = mdns_resp_add_netif(netif, adapter->cfg.hostname MDNS_TTL) == ERR_OK)) {
+
+            mdns_resp_add_service(netif, adapter->cfg.hostname, "_device-info", DNSSD_PROTO_TCP, 0 MDNS_TTL, mdns_device_info, "version=" GRBL_VERSION);
+
+            if(adapter->services.http)
+                mdns_resp_add_service(netif, adapter->cfg.hostname, "_http", DNSSD_PROTO_TCP, adapter->cfg.http_port MDNS_TTL, mdns_service_info, "path=/");
+            if(adapter->services.webdav)
+                mdns_resp_add_service(netif, adapter->cfg.hostname, "_webdav", DNSSD_PROTO_TCP, adapter->cfg.http_port MDNS_TTL, mdns_service_info, "path=/");
+            if(adapter->services.websocket)
+                mdns_resp_add_service(netif, adapter->cfg.hostname, "_websocket", DNSSD_PROTO_TCP, adapter->cfg.websocket_port MDNS_TTL, mdns_service_info, NULL);
+            if(adapter->services.telnet)
+                mdns_resp_add_service(netif, adapter->cfg.hostname, "_telnet", DNSSD_PROTO_TCP, adapter->cfg.telnet_port MDNS_TTL, mdns_service_info, NULL);
+            if(adapter->services.ftp)
+                mdns_resp_add_service(netif, adapter->cfg.hostname, "_ftp", DNSSD_PROTO_TCP, adapter->cfg.ftp_port MDNS_TTL, mdns_service_info, "path=/");
+
+  //          mdns_resp_announce(netif);
+        }
+    }
+
+  #endif
+#endif // MDNS_ENABLE
+
+#if MQTT_ENABLE
+    if(!adapter->status.mqtt_connected)
+        mqtt_connect(get_info(adapter->if_name), &adapter->cfg.mqtt);
+#endif
+
+#if MODBUS_ENABLE & MODBUS_TCP_ENABLED
+    modbus_tcp_client_start();
+#endif
+}
+
+void networking_stop_services (netif_t *netif, netadapter_t *adapter)
+{
+    network_services_t running;
+
+    running.mask = adapter->services.mask;
+    adapter->services.mask = 0;
+
+#if xHTTP_ENABLE
+    if(running.http)
+        httpdaemon_stop();
+#endif
+#if TELNET_ENABLE
+    if(running.telnet)
+        telnetd_stop();
+#endif
+#if WEBSOCKET_ENABLE
+    if(running.websocket)
+        websocketd_stop();
+#endif
+#if SSDP_ENABLE
+    if(!running.ssdp)
+        ssdp_stop();
+#endif
+//    if(running.dns)
+//        dns_server_stop();
+}
+
 #if SNTP_ENABLE
+
+FLASHMEM static bool publish_rtc_set (network_info_t *info, network_flags_t flags, void *data)
+{
+    flags.rtc_set = On;
+
+    network_event(info->interface, (network_status_t){ .flags = flags, .changed.rtc_set = On });
+
+    return false;
+}
 
 FLASHMEM bool networking_start_sntp (network_settings_t *network)
 {
@@ -451,7 +653,8 @@ FLASHMEM bool networking_start_sntp (network_settings_t *network)
 FLASHMEM void networking_set_rtc (uint32_t sec, uint32_t us)
 {
     time_t time = sec - ((u32_t)2208988800);
-    hal.rtc.set_datetime(localtime(&time));
+    if(hal.rtc.set_datetime(localtime(&time)))
+        networking_enumerate_interfaces(publish_rtc_set, NULL);
     sntp_stop();
 }
 
@@ -479,6 +682,56 @@ FLASHMEM void networking_make_mqtt_clientid (const char *mac, char *client_id)
 }
 
 #endif
+
+#if LWIP_ALTCP_TLS
+
+cert_file_t *networking_get_certificate (const char *name)
+{
+    const char *path;
+    vfs_stat_t st;
+    cert_file_t *cert = NULL;
+
+    if((path = vfs_locate_file(name)) && vfs_stat(path, &st) == 0 && (cert = malloc(st.st_size + sizeof(cert_file_t)))) {
+        vfs_file_t *f;
+        if(!((f = vfs_open(path, "rb")) && vfs_read(cert->data, cert->size = st.st_size, 1, f) == st.st_size)) {
+            free(cert);
+            cert = NULL;
+        } else {
+            cert->data[cert->size++] = '\0';
+#if xLWIP_ALTCP_TLS_MBEDTLS
+            mbedtls_x509_crt x509;
+            mbedtls_x509_crt_init(&x509);
+            if(mbedtls_x509_crt_parse(&x509, cert->data, cert->size)) {
+                free(cert);
+                cert = NULL;
+            }
+#endif
+        }
+    }
+
+    return cert;
+}
+
+struct altcp_tls_config *networking_tls_config (void)
+{
+    static cert_file_t *sc, *sk;
+
+    struct altcp_tls_config *cfg = NULL;
+
+    sk = networking_get_certificate("server.key");
+    sc = networking_get_certificate("server.cert");
+
+    if(!(sk && sc && (cfg = altcp_tls_create_config_server_privkey_cert(sk->data, sk->size, NULL, 0, sc->data, sc->size)))) {
+        if(sk)
+            free(sk);
+        if(sc)
+            free(sc);
+    }
+
+    return cfg;
+}
+
+#endif // LWIP_ALTCP_TLS
 
 #ifdef __GNUC__
 #pragma GCC diagnostic pop

@@ -35,6 +35,7 @@
  * 2021-12-28: Modified by Terje Io for grblHAL networking
  * 2025-03-06: Modified by Terje Io for grblHAL VFS
  * 2026-01-16: Modified by Terje Io to use absolute paths vs VFS
+ * 2026-11-13: Added FTPS, implicit mode 
  */
 
 /*
@@ -251,6 +252,9 @@ typedef struct  {
 } ftpd_cmd_t;
 
 typedef struct ftpd_msgstate {
+    bool welcome;
+    bool encrypt;
+    bool passive;
     enum ftpd_state_e state;
     sfifo_t fifo;
     vfs_t *vfs;
@@ -259,7 +263,6 @@ typedef struct ftpd_msgstate {
     struct altcp_pcb *datalistenpcb;
     struct altcp_pcb *datapcb;
     ftpd_datastate_t *datafs;
-    int passive;
     char *renamefrom;
     ftpd_cmd_t cmd;
     char _cwd[101];
@@ -277,6 +280,9 @@ static struct {
 static bool fs_mounted = false;
 static on_vfs_mount_ptr on_vfs_mount;
 static on_vfs_unmount_ptr on_vfs_unmount;
+#if FTP_ENABLE_FTPS
+static struct altcp_tls_config *tls_config;
+#endif
 
 static void send_msg (struct altcp_pcb *pcb, ftpd_msgstate_t *fsm, const char *msg, ...);
 
@@ -285,7 +291,7 @@ FLASHMEM static void ftpd_dataerr (void *arg, err_t err)
     ftpd_datastate_t *fsd = arg;
 
     LWIP_DEBUGF(FTPD_DEBUG, ("ftpd_dataerr: %s (%i)\n", lwip_strerr(err), err));
-    if (fsd != NULL) {
+    if(fsd) {
         fsd->msgfs->datafs = NULL;
         fsd->msgfs->state = FTPD_IDLE;
         free(fsd);
@@ -325,9 +331,10 @@ FLASHMEM static void ftpd_dataclose (struct altcp_pcb *pcb, ftpd_datastate_t *fs
     altcp_arg(pcb, NULL);
     altcp_sent(pcb, NULL);
     altcp_recv(pcb, NULL);
+    altcp_close(pcb);
 
-    if (fsd->msgfs) {
-        if (fsd->msgfs->datalistenpcb) {
+    if(fsd->msgfs) {
+        if(fsd->msgfs->datalistenpcb) {
             altcp_arg(fsd->msgfs->datalistenpcb, NULL);
             altcp_accept(fsd->msgfs->datalistenpcb, NULL);
             altcp_close(fsd->msgfs->datalistenpcb);
@@ -339,9 +346,6 @@ FLASHMEM static void ftpd_dataclose (struct altcp_pcb *pcb, ftpd_datastate_t *fs
 
     sfifo_close(&fsd->fifo);
     free(fsd);
-
-    altcp_arg(pcb, NULL);
-    altcp_close(pcb);
 }
 
 FLASHMEM static void send_data (struct altcp_pcb *pcb, ftpd_datastate_t *fsd)
@@ -369,25 +373,25 @@ FLASHMEM static void send_data (struct altcp_pcb *pcb, ftpd_datastate_t *fsd)
 
         if(altcp_write(pcb, fsd->fifo.buffer + i, len, 1) != ERR_OK) {
             LWIP_DEBUGF(FTPD_DEBUG, ("send_data: error writing!\n"));
-            return;
+        } else {
+            fsd->fifo.readpos += len;
+            if(fsd->eof && sfifo_used(&fsd->fifo) == 0)
+                altcp_output(pcb);
         }
-
-        fsd->fifo.readpos += len;
-        if(fsd->eof && sfifo_used(&fsd->fifo) == 0)
-            altcp_output(pcb);
     }
 }
 
 FLASHMEM static void send_file (ftpd_datastate_t *fsd, struct altcp_pcb *pcb)
 {
-    if (!fsd->connected)
+    static char buffer[512];
+
+    if(!fsd->connected)
         return;
 
-    int len = 0;
+    size_t len = 0;
+    vfs_errno = 0;
 
-    if (fsd->vfs_file) {
-
-        static char buffer[512];
+    if(fsd->vfs_file) {
 
         LWIP_DEBUGF(FTPD_DEBUG, ("send_file: %d\n", sfifo_space(&fsd->fifo)));
 
@@ -395,15 +399,15 @@ FLASHMEM static void send_file (ftpd_datastate_t *fsd, struct altcp_pcb *pcb)
 
             len = vfs_read(buffer, 1, len > sizeof(buffer) ? sizeof(buffer) : len, fsd->vfs_file);
 
-            if (vfs_errno) {
+            if(vfs_errno) {
                 fsd->vfs_file = NULL; /* FS error */
                 break;
             }
 
-            if (len > 0)
+            if(len > 0)
                 sfifo_write(&fsd->fifo, buffer, len);
 
-            if ((fsd->eof = vfs_eof(fsd->vfs_file))) {
+            if((fsd->eof = vfs_eof(fsd->vfs_file))) {
                 vfs_close(fsd->vfs_file);
                 fsd->vfs_file = NULL;
                 break;
@@ -414,17 +418,15 @@ FLASHMEM static void send_file (ftpd_datastate_t *fsd, struct altcp_pcb *pcb)
             send_data(pcb, fsd);
     }
 
-    if (!fsd->vfs_file) {
-
-        if (len >= 0 && sfifo_used(&fsd->fifo) > 0) {
+    if(!fsd->vfs_file) {
+        if(vfs_errno == 0 && sfifo_used(&fsd->fifo) > 0)
             send_data(pcb, fsd);
-            return;
+        else {
+            ftpd_msgstate_t *fsm = fsd->msgfs;
+            struct altcp_pcb *msgpcb = fsd->msgpcb;
+            ftpd_dataclose(pcb, fsd);
+            send_msg(msgpcb, fsm, vfs_errno ? msg451 : msg226);
         }
-
-        ftpd_msgstate_t *fsm = fsd->msgfs;
-        struct altcp_pcb *msgpcb = fsd->msgpcb;
-        ftpd_dataclose(pcb, fsd);
-        send_msg(msgpcb, fsm, len < 0 ? msg451 : msg226);
     }
 }
 
@@ -433,17 +435,18 @@ FLASHMEM static void send_next_directory (ftpd_datastate_t *fsd, struct altcp_pc
     int len;
     char buffer[512];
 
-    while (1) {
-        if (fsd->vfs_dirent == NULL)
+    while(true) {
+
+        if(fsd->vfs_dirent == NULL)
             fsd->vfs_dirent = fs_mounted ? vfs_readdir(fsd->vfs_dir) : NULL;
 
         while(fsd->vfs_dirent && fsd->vfs_dirent->st_mode.hidden)
             fsd->vfs_dirent = vfs_readdir(fsd->vfs_dir);
 
-        if (fsd->vfs_dirent) {
-            if (shortlist) {
+        if(!(fsd->eof = fsd->vfs_dirent == NULL)) {
+            if(shortlist) {
                 len = sprintf(buffer, "%s\r\n", fsd->vfs_dirent->name);
-                if (sfifo_space(&fsd->fifo) < len) {
+                if(sfifo_space(&fsd->fifo) < len) {
                     send_data(pcb, fsd);
                     return;
                 }
@@ -494,18 +497,16 @@ FLASHMEM static void send_next_directory (ftpd_datastate_t *fsd, struct altcp_pc
                 fsd->vfs_dirent = NULL;
             }
         } else {
-
-            if(sfifo_used(&fsd->fifo) > 0) {
+            if(sfifo_used(&fsd->fifo) > 0)
                 send_data(pcb, fsd);
-                return;
+            else {
+                ftpd_msgstate_t *fsm = fsd->msgfs;
+                struct altcp_pcb *msgpcb = fsd->msgpcb;
+                ftpd_dataclose(pcb, fsd);
+                fsm->datapcb = NULL;
+                send_msg(msgpcb, fsm, msg226);
             }
-
-            ftpd_msgstate_t *fsm = fsd->msgfs;
-            struct altcp_pcb *msgpcb = fsd->msgpcb;
-            ftpd_dataclose(pcb, fsd);
-            fsm->datapcb = NULL;
-            send_msg(msgpcb, fsm, msg226);
-            return;
+            break;
         }
     }
 }
@@ -514,7 +515,7 @@ FLASHMEM static err_t ftpd_datasent (void *arg, struct altcp_pcb *pcb, u16_t len
 {
     ftpd_datastate_t *fsd = arg;
 
-    switch (fsd->msgfs->state) {
+    switch(fsd->msgfs->state) {
         case FTPD_LIST:
             send_next_directory(fsd, pcb, 0);
             break;
@@ -540,16 +541,15 @@ FLASHMEM static err_t ftpd_datarecv (void *arg, struct altcp_pcb *pcb, struct pb
 {
     ftpd_datastate_t *fsd = arg;
 
-    if (err == ERR_OK && p != NULL) {
+    if(err == ERR_OK && p) {
 
         u16_t tot_len = 0;
 
         struct pbuf *q = p;
         do {
-            int len;
-            len = vfs_write(q->payload, 1, q->len, fsd->vfs_file);
+            size_t len = vfs_write(q->payload, 1, q->len, fsd->vfs_file);
             tot_len += len;
-            if (len != q->len)
+            if(len != q->len)
                 break;
         } while((q = q->next));
 
@@ -558,7 +558,8 @@ FLASHMEM static err_t ftpd_datarecv (void *arg, struct altcp_pcb *pcb, struct pb
         pbuf_free(p);
     }
 
-    if (err == ERR_OK && p == NULL) {
+    if(err == ERR_OK && p == NULL) {
+
         ftpd_msgstate_t *fsm = fsd->msgfs;
         struct altcp_pcb *msgpcb = fsd->msgpcb;
 
@@ -570,12 +571,35 @@ FLASHMEM static err_t ftpd_datarecv (void *arg, struct altcp_pcb *pcb, struct pb
     return ERR_OK;
 }
 
+FLASHMEM static err_t ftpd_datapoll (void *arg, struct altcp_pcb *pcb)
+{
+    ftpd_datastate_t *fsd = arg;
+
+    if(fsd) {
+
+        if(!fsd->connected && altcp_sndbuf(pcb)) {
+            fsd->connected = 1;
+            altcp_poll(pcb, NULL, 0);
+        }
+
+        if(fsd->connected)
+            ftpd_datasent(fsd, pcb, 0);
+    }
+
+    return ERR_OK;
+}
+
 FLASHMEM static err_t ftpd_dataconnected (void *arg, struct altcp_pcb *pcb, err_t err)
 {
     ftpd_datastate_t *fsd = arg;
 
     fsd->msgfs->datapcb = pcb;
-    fsd->connected = 1;
+    if(!(fsd->connected = !!altcp_sndbuf(pcb)))
+        altcp_poll(pcb, ftpd_datapoll, 1);
+
+#if FTP_ENABLE_FTPS
+    altcp_arg(pcb, fsd); //TODO: why is this needed when TLS is enabled?
+#endif
 
     /* Tell TCP that we wish to be informed of incoming data by a call
        to the ftpd_datarecv() function. */
@@ -586,59 +610,52 @@ FLASHMEM static err_t ftpd_dataconnected (void *arg, struct altcp_pcb *pcb, err_
     altcp_sent(pcb, ftpd_datasent);
     altcp_err(pcb, ftpd_dataerr);
 
-    switch (fsd->msgfs->state) {
-        case FTPD_LIST:
-            send_next_directory(fsd, pcb, 0);
-            break;
-        case FTPD_NLST:
-            send_next_directory(fsd, pcb, 1);
-            break;
-        case FTPD_RETR:
-#if FTP_TXPOLL
-            poll.fsd = fsd;
-            poll.pcb = pcb;
-#else
-            send_file(fsd, pcb);
-#endif
-            break;
-        default:
-            break;
-    }
+    if(fsd->connected)
+        ftpd_datasent(fsd, pcb, 0);
 
     return ERR_OK;
 }
-
-FLASHMEM static int open_dataconnection (struct altcp_pcb *pcb, ftpd_msgstate_t *fsm)
+FLASHMEM static ftpd_datastate_t *init_dataconnection (struct altcp_pcb *pcb, ftpd_msgstate_t *fsm)
 {
-    if (fsm->passive)
-        return 0;
+    ftpd_datastate_t *ds;
+
+    if((ds = calloc(1, sizeof(ftpd_datastate_t)))) {
+        if(sfifo_init(&ds->fifo, 3000)) {
+            free(ds);
+            ds = NULL;
+            LWIP_DEBUGF(FTPD_DEBUG, ("open_dataconnection: Out of memory\n"));
+            send_msg(pcb, fsm, msg451);
+        } else {
+            ds->msgfs = fsm;
+            ds->msgpcb = pcb;
+        }
+    }
+
+    return ds;
+}
+
+FLASHMEM static bool open_dataconnection (struct altcp_pcb *pcb, ftpd_msgstate_t *fsm)
+{
+    if(fsm->passive)
+        return false;
 
     /* Allocate memory for the structure that holds the state of the connection. */
-    fsm->datafs = malloc(sizeof(ftpd_datastate_t));
+    if(!(fsm->datafs = init_dataconnection(pcb, fsm)))
+        return true;
 
-    if (fsm->datafs == NULL) {
-        LWIP_DEBUGF(FTPD_DEBUG, ("open_dataconnection: Out of memory\n"));
-        send_msg(pcb, fsm, msg451);
-        return 1;
-    }
+#if FTP_ENABLE_FTPS
+    if(tls_config)
+        fsm->datapcb = altcp_tls_new(tls_config, IPADDR_TYPE_ANY);
+    else
+#endif
+    fsm->datapcb = altcp_tcp_new_ip_type(IPADDR_TYPE_ANY);
 
-    memset(fsm->datafs, 0, sizeof(ftpd_datastate_t));
-    fsm->datafs->msgfs = fsm;
-    fsm->datafs->msgpcb = pcb;
-
-    if (sfifo_init(&fsm->datafs->fifo, 2000) != 0) {
-        free(fsm->datafs);
-        send_msg(pcb, fsm, msg451);
-        return 1;
-    }
-
-    fsm->datapcb = altcp_new();
-
-    if (fsm->datapcb == NULL) {
+    if(fsm->datapcb == NULL) {
         sfifo_close(&fsm->datafs->fifo);
         free(fsm->datafs);
+        fsm->datafs = NULL;
         send_msg(pcb, fsm, msg451);
-        return 1;
+        return true;
     }
 
     /* Tell TCP that this is the structure we wish to be passed for our callbacks. */
@@ -649,7 +666,7 @@ FLASHMEM static int open_dataconnection (struct altcp_pcb *pcb, ftpd_msgstate_t 
     altcp_connect(fsm->datapcb, &dataip, fsm->dataport, ftpd_dataconnected);
     LWIP_DEBUGF(FTPD_DEBUG, ("open con\n"));
 
-    return 0;
+    return false;
 }
 
 FLASHMEM static void cmd_user (char *arg, struct altcp_pcb *pcb, ftpd_msgstate_t *fsm)
@@ -827,6 +844,17 @@ FLASHMEM static void cmd_noop (char *arg, struct altcp_pcb *pcb, ftpd_msgstate_t
     send_msg(pcb, fsm, msg200);
 }
 
+#if FTP_ENABLE_FTPS
+
+FLASHMEM static void cmd_prot (char *arg, struct altcp_pcb *pcb, ftpd_msgstate_t *fsm)
+{
+    fsm->encrypt = *arg == 'P';
+
+    send_msg(pcb, fsm, msg200);
+}
+
+#endif
+
 FLASHMEM static void cmd_site (char *arg, struct altcp_pcb *pcb, ftpd_msgstate_t *fsm)
 {
     const char *msg = msg502;
@@ -888,81 +916,60 @@ FLASHMEM static void cmd_syst (char *arg, struct altcp_pcb *pcb, ftpd_msgstate_t
 FLASHMEM static void cmd_pasv (char *arg, struct altcp_pcb *pcb, ftpd_msgstate_t *fsm)
 {
     static u16_t port = 4096;
-    static u16_t start_port = 4096;
+
+    err_t err;
     struct altcp_pcb *temppcb;
 
     /* Allocate memory for the structure that holds the state of the connection. */
-    if (!(fsm->datafs = malloc(sizeof(ftpd_datastate_t)))) {
-        LWIP_DEBUGF(FTPD_DEBUG, ("cmd_pasv: Out of memory\n"));
-        send_msg(pcb, fsm, msg451);
+    if(!(fsm->datafs = init_dataconnection(pcb, fsm)))
         return;
-    }
 
-    memset(fsm->datafs, 0, sizeof(ftpd_datastate_t));
-
-    if (sfifo_init(&fsm->datafs->fifo, 3000) != 0) {
-        free(fsm->datafs);
-        send_msg(pcb, fsm, msg451);
-        return;
-    }
-
-    if (!(fsm->datalistenpcb = altcp_new())) {
-        free(fsm->datafs);
+#if FTP_ENABLE_FTPS
+    if(!(fsm->datalistenpcb = fsm->encrypt
+                               ? altcp_tls_new(tls_config, IPADDR_TYPE_ANY)
+                               : altcp_tcp_new_ip_type(IPADDR_TYPE_ANY))) {
+#else
+    if(!(fsm->datalistenpcb = altcp_tcp_new_ip_type(IPADDR_TYPE_ANY))) {
+#endif
         sfifo_close(&fsm->datafs->fifo);
+        free(fsm->datafs);
+        fsm->datafs = NULL;
         send_msg(pcb, fsm, msg451);
         return;
     }
 
-    start_port = port;
-
-    while (1) {
-        err_t err;
-
+    do {
         if(++port > 0x7fff)
             port = 4096;
+    } while((err = altcp_bind(fsm->datalistenpcb, altcp_get_ip(pcb, true), (fsm->dataport = port)) == ERR_USE));
 
-        fsm->dataport = port;
+    if((fsm->passive = err == ERR_OK && !!(temppcb = altcp_listen(fsm->datalistenpcb)))) {
 
-        if ((err = altcp_bind(fsm->datalistenpcb, (ip_addr_t*)&pcb->local_ip, fsm->dataport)) == ERR_OK)
-            break;
+        ip_addr_t *ip = altcp_get_ip(pcb, true);
 
-        if (start_port == port)
-            err = ERR_CLSD;
+        fsm->datalistenpcb = temppcb;
 
-        if (err == ERR_USE)
-            continue;
-        else {
-            ftpd_dataclose(fsm->datalistenpcb, fsm->datafs);
-            fsm->datalistenpcb = NULL;
-            fsm->datafs = NULL;
-            return;
-        }
-    }
+        /* Tell TCP that this is the structure we wish to be passed for our callbacks. */
+        altcp_arg(fsm->datalistenpcb, fsm->datafs);
+        altcp_accept(fsm->datalistenpcb, ftpd_dataconnected);
 
-    if (!(temppcb = altcp_listen(fsm->datalistenpcb))) {
+
+#if LWIP_IPV4 && LWIP_IPV6
+        send_msg(pcb, fsm, msg227, ip4_addr1(&ip->u_addr.ip4), ip4_addr2(&ip->u_addr.ip4), ip4_addr3(&ip->u_addr.ip4), ip4_addr4(&ip->u_addr.ip4), (fsm->dataport >> 8) & 0xff, (fsm->dataport) & 0xff);
+#else
+        send_msg(pcb, fsm, msg227, ip4_addr1(ip), ip4_addr2(ip), ip4_addr3(ip), ip4_addr4(ip), (fsm->dataport >> 8) & 0xff, (fsm->dataport) & 0xff);
+#endif
+    } else {
         LWIP_DEBUGF(FTPD_DEBUG, ("cmd_pasv: tcp_listen failed\n"));
         ftpd_dataclose(fsm->datalistenpcb, fsm->datafs);
         fsm->datalistenpcb = NULL;
         fsm->datafs = NULL;
-        return;
     }
-
-    fsm->datalistenpcb = temppcb;
-    fsm->passive = 1;
-    fsm->datafs->connected = 0;
-    fsm->datafs->msgfs = fsm;
-    fsm->datafs->msgpcb = pcb;
-
-    /* Tell TCP that this is the structure we wish to be passed for our callbacks. */
-    altcp_arg(fsm->datalistenpcb, fsm->datafs);
-    altcp_accept(fsm->datalistenpcb, ftpd_dataconnected);
-
-    send_msg(pcb, fsm, msg227, ip4_addr1(ip_2_ip4(&pcb->local_ip)), ip4_addr2(ip_2_ip4(&pcb->local_ip)), ip4_addr3(ip_2_ip4(&pcb->local_ip)), ip4_addr4(ip_2_ip4(&pcb->local_ip)), (fsm->dataport >> 8) & 0xff, (fsm->dataport) & 0xff);
 }
 
 FLASHMEM static void cmd_abrt (char *arg, struct altcp_pcb *pcb, ftpd_msgstate_t *fsm)
 {
-    if (fsm->datafs != NULL) {
+    if(fsm->datafs) {
         altcp_arg(fsm->datapcb, NULL);
         altcp_sent(fsm->datapcb, NULL);
         altcp_recv(fsm->datapcb, NULL);
@@ -1105,6 +1112,11 @@ PROGMEM static const ftpd_command_t ftpd_commands[] = {
     { "DELE", cmd_dele, .check_busy = 1, .check_fs = 1, .msg = msg450 },
     { "PASV", cmd_pasv },
     { "SITE", cmd_site, .check_busy = 1, .check_fs = 1, .msg = msg450 },
+#if FTP_ENABLE_FTPS
+    { "AUTH", cmd_noop },
+    { "PBSZ", cmd_noop },
+    { "PROT", cmd_prot },
+#endif
     { NULL }
 };
 
@@ -1129,7 +1141,7 @@ FLASHMEM static void send_msgdata (struct altcp_pcb *pcb, ftpd_msgstate_t *fsm)
             i = 0;
         }
 
-        if(altcp_write(pcb, fsm->fifo.buffer + i, len, 1) != ERR_OK) {
+        if(len && altcp_write(pcb, fsm->fifo.buffer + i, len, 1) != ERR_OK) {
             LWIP_DEBUGF(FTPD_DEBUG, ("send_msgdata: error writing!\n"));
             return;
         }
@@ -1207,7 +1219,6 @@ FLASHMEM static void ftpd_msgclose (struct altcp_pcb *pcb, ftpd_msgstate_t *fsm)
 
     free(fsm);
 
-    altcp_arg(pcb, NULL);
     altcp_close(pcb);
 }
 
@@ -1215,9 +1226,9 @@ FLASHMEM static err_t ftpd_msgsent (void *arg, struct altcp_pcb *pcb, u16_t len)
 {
     ftpd_msgstate_t *fsm = arg;
 
-    if ((sfifo_used(&fsm->fifo) == 0) && (fsm->state == FTPD_QUIT))
+    if((sfifo_used(&fsm->fifo) == 0) && (fsm->state == FTPD_QUIT))
         ftpd_msgclose(pcb, fsm);
-    else if (pcb->state <= ESTABLISHED)
+    else // if (pcb->state <= ESTABLISHED) // TODO: is this needed?
         send_msgdata(pcb, fsm);
 
     return ERR_OK;
@@ -1227,26 +1238,27 @@ FLASHMEM static err_t ftpd_msgrecv (void *arg, struct altcp_pcb *pcb, struct pbu
 {
     ftpd_msgstate_t *fsm = arg;
 
-    if (err == ERR_OK && p != NULL) {
+    if(err == ERR_OK && p != NULL) {
+
+        char *tmp = NULL;
 
         /* Inform TCP that we have taken the data. */
         altcp_recved(pcb, p->tot_len);
 
 //        LWIP_DEBUGF(FTPD_DEBUG, ("tcp rcvd %d\n", p->tot_len));
 
-        if(fsm->cmd.text) {
-            fsm->cmd.text = realloc(fsm->cmd.text, fsm->cmd.len + p->tot_len);
-        } else if (*(char *)(p->payload) != TELNET_IAC) { // Ditch packet if telnet commands
-            fsm->cmd.len = 0;
-            fsm->cmd.text = malloc(p->tot_len + 1);
+        if(fsm->cmd.text || *(char *)(p->payload) != TELNET_IAC  ) { // Ditch initial packet if telnet commands
+            if(fsm->cmd.text == NULL)
+                fsm->cmd.len = 1;
+            fsm->cmd.text = realloc((tmp = fsm->cmd.text), fsm->cmd.len + p->tot_len);
         }
 
-        if (fsm->cmd.text) {
+        if(fsm->cmd.text) {
 
             char cmd[5];
-            char *pt = fsm->cmd.text + (fsm->cmd.len ? fsm->cmd.len - 1 : fsm->cmd.len);
+            char *pt = fsm->cmd.text + fsm->cmd.len - 1;
 
-            fsm->cmd.len += p->tot_len + (fsm->cmd.len == 0 ? 1 : 0);
+            fsm->cmd.len += p->tot_len;
 
             struct pbuf *q = p;
             do {
@@ -1257,13 +1269,13 @@ FLASHMEM static err_t ftpd_msgrecv (void *arg, struct altcp_pcb *pcb, struct pbu
             *pt = '\0';
             if((pt = strchr(fsm->cmd.text, '\n'))) {
 
-                while (((*pt == '\r') || (*pt == '\n')) && pt >= fsm->cmd.text)
+                while(((*pt == '\r') || (*pt == '\n')) && pt >= fsm->cmd.text)
                     *pt-- = '\0';
 
                 LWIP_DEBUGF(FTPD_DEBUG, ("query: %s\n", fsm->cmd.text));
 
                 strncpy(cmd, fsm->cmd.text, 4);
-                for (pt = cmd; isalpha((uint8_t)*pt) && pt < &cmd[4]; pt++)
+                for(pt = cmd; isalpha((uint8_t)*pt) && pt < &cmd[4]; pt++)
                     *pt = toupper(*pt);
 
                 *pt = '\0';
@@ -1289,10 +1301,12 @@ FLASHMEM static err_t ftpd_msgrecv (void *arg, struct altcp_pcb *pcb, struct pbu
                 free(fsm->cmd.text);
                 fsm->cmd.text = NULL;
             }
-        }
+        } else if(tmp)
+            free(tmp);
+
         pbuf_free(p);
 
-    } else if (err == ERR_OK && p == NULL)
+    } else if(err == ERR_OK && p == NULL)
         ftpd_msgclose(pcb, fsm);
 
     return ERR_OK;
@@ -1302,8 +1316,8 @@ FLASHMEM static err_t ftpd_msgpoll (void *arg, struct altcp_pcb *pcb)
 {
     ftpd_msgstate_t *fsm = arg;
 
-    if (fsm != NULL && fsm->datafs && fsm->datafs->connected) {
-        switch (fsm->state) {
+    if(fsm) {
+        if(fsm->datafs && fsm->datafs->connected) switch(fsm->state) {
             case FTPD_LIST:
                 send_next_directory(fsm->datafs, fsm->datapcb, 0);
                 break;
@@ -1315,6 +1329,9 @@ FLASHMEM static err_t ftpd_msgpoll (void *arg, struct altcp_pcb *pcb)
                 break;
             default:
                 break;
+        } else if(fsm->state == FTPD_IDLE && !fsm->welcome && altcp_sndbuf(pcb)) {
+            fsm->welcome = true;
+            send_msg(pcb, fsm, msg220);
         }
     }
 
@@ -1364,7 +1381,8 @@ FLASHMEM static err_t ftpd_msgaccept (void *arg, struct altcp_pcb *pcb, err_t er
     altcp_err(pcb, ftpd_msgerr);
     altcp_poll(pcb, ftpd_msgpoll, FTPD_POLL_INTERVAL);
 
-    send_msg(pcb, fsm, msg220);
+    if((fsm->welcome = !!altcp_sndbuf(pcb)))
+        send_msg(pcb, fsm, msg220);
 
     return ERR_OK;
 }
@@ -1412,12 +1430,11 @@ FLASHMEM static void onUnmount (const char *path)
     fs_mounted = ftp_check_mounts();
 }
 
-FLASHMEM bool ftpd_init (uint16_t port)
+FLASHMEM static err_t ftpd_init_pcb (struct altcp_pcb *pcb, u16_t port)
 {
-    err_t err;
-    struct altcp_pcb *pcb = altcp_new();
+    err_t err = ERR_USE;
 
-    if((err = altcp_bind(pcb, IP_ADDR_ANY, port)) == ERR_OK) {
+    if(pcb && (err = altcp_bind(pcb, IP_ANY_TYPE, port)) == ERR_OK) {
 
         vfs_load_plugin(vfs_default_fs);
 
@@ -1437,7 +1454,35 @@ FLASHMEM bool ftpd_init (uint16_t port)
         fs_mounted = ftp_check_mounts();
     }
 
+    return err;
+}
+
+FLASHMEM bool ftpd_init (uint16_t port)
+{
+    err_t err;
+    struct altcp_pcb *pcb = altcp_tcp_new_ip_type(IPADDR_TYPE_ANY);
+
+    err = ftpd_init_pcb(pcb, port);
+
     return err == ERR_OK;
 }
+
+#if FTP_ENABLE_FTPS
+
+FLASHMEM bool ftpd_inits (struct altcp_tls_config *conf, uint16_t port)
+{
+    err_t err = ERR_VAL;
+#if LWIP_ALTCP_TLS
+    struct altcp_pcb *pcb_tls = altcp_tls_new((tls_config = conf), IPADDR_TYPE_ANY);
+    LWIP_ASSERT("ftpd_inits: altcp_tls_new failed", pcb_tls != NULL);
+    err = ftpd_init_pcb(pcb_tls, port);
+#else /* LWIP_ALTCP_TLS */
+    LWIP_UNUSED_ARG(conf);
+#endif /* LWIP_ALTCP_TLS */
+
+    return err == ERR_OK;
+}
+
+#endif //  FTP_ENABLE_FTPS
 
 #endif // FTP_ENABLE

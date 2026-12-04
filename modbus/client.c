@@ -384,12 +384,6 @@ static err_t modbus_client_connect (modbus_session_t *session)
 {
     err_t err = ERR_MEM;
 
-#if LWIP_ALTCP && LWIP_ALTCP_TLS
-    if (modbus_client_tls_config)
-        session->pcb = altcp_tls_new(modbus_client_server_tls_config, IP_GET_TYPE(remote_ip));
-    else
-#endif
-
     session->pcb = altcp_tcp_new_ip_type(IP_GET_TYPE(session->settings->ip));
 
     if(session->pcb != NULL) {
@@ -616,7 +610,7 @@ void modbus_tcp_client_start (void)
 
 void modbus_tcp_client_init (void)
 {
-    const modbus_api_t api = {
+    static const modbus_api_t api = {
         .interface = Modbus_InterfaceTCP,
         .is_up = modbus_tcp_isup,
         .flush_queue = modbus_tcp_flush_queue,
