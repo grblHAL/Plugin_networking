@@ -162,6 +162,7 @@ typedef struct ws_sessiondata
     uint8_t errorCount;
     uint8_t pingCount;
     char *http_request;
+    uint32_t hdrptr;
     uint8_t *payload;
     bool collect_payload;
     uint32_t hdrsize;
@@ -1005,7 +1006,7 @@ FLASHMEM bool websocket_claim_stream (websocket_t *websocket)
 //
 FLASHMEM static err_t http_recv (void *arg, struct altcp_pcb *pcb, struct pbuf *p, err_t err)
 {
-    static uint32_t ptr = 0;
+    uint32_t ptr;
 
     ws_sessiondata_t *session = arg;
 
@@ -1022,6 +1023,8 @@ FLASHMEM static err_t http_recv (void *arg, struct altcp_pcb *pcb, struct pbuf *
 
         return ERR_OK;
     }
+
+    ptr = session->hdrptr;
 
     if(session->http_request == NULL) {
         ptr = 0;
@@ -1063,6 +1066,7 @@ FLASHMEM static err_t http_recv (void *arg, struct altcp_pcb *pcb, struct pbuf *
     pbuf_free(p);
 
     session->http_request[ptr] = '\0';
+    session->hdrptr = ptr;
 
     if((hdr_ok = strstr(session->http_request, CRLF CRLF))) {
 
@@ -1144,6 +1148,8 @@ FLASHMEM static err_t http_recv (void *arg, struct altcp_pcb *pcb, struct pbuf *
                 char *response = memcpy(rsp /*session->http_request*/, WS_RSP, sizeof(WS_RSP) - 1);
 
                 // Concatenate keys
+                if(strlen(argp) > sizeof(key) - sizeof(WS_GUID))
+                    argp[sizeof(key) - sizeof(WS_GUID)] = '\0'; // over-long key: handshake will simply fail
                 strcpy(key, argp);
                 strcat(key, WS_GUID);
 
@@ -1162,7 +1168,7 @@ FLASHMEM static err_t http_recv (void *arg, struct altcp_pcb *pcb, struct pbuf *
                 // Upgrade...
                 if (olen) {
                     response[olen + sizeof(WS_RSP) - 1] = '\0';
-                    if(protocol) {
+                    if(protocol && strlen(response) + strlen(protocol) + sizeof(WS_PROT) + 6 <= sizeof(rsp)) {
                         strcat(response, CRLF);
                         strcat(response, WS_PROT);
                         strcat(response, protocol);
