@@ -43,6 +43,10 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <stdio.h>
 #include <string.h>
 
+#if MDNS_ENABLE && defined(GRBL_ESP32)
+#include "mdns.h"
+#endif
+
 #ifndef MDNS_TTL
 #define MDNS_TTL , 32
 #endif
@@ -432,7 +436,7 @@ __attribute__((weak)) bool bmac_wifi_get (uint8_t mac[6])
     return false;
 }
 
-#if MDNS_ENABLE
+#if MDNS_ENABLE && !defined(GRBL_ESP32)
 
 FLASHMEM static void mdns_device_info (struct mdns_service *service, void *txt_userdata)
 {
@@ -525,8 +529,8 @@ void networking_start_services (netif_t *netif, netadapter_t *adapter)
 
   #ifdef GRBL_ESP32
 
-    if(*network.hostname && network.services.mdns && !services.mdns) {
-        if((services.mdns = mdns_init() == ESP_OK)) {
+    if(*adapter->cfg.hostname && adapter->cfg.services.mdns && !adapter->services.mdns) {
+        if((adapter->services.mdns = mdns_init() == ESP_OK)) {
 
             mdns_hostname_set(adapter->cfg.hostname);
             mdns_instance_name_set(adapter->cfg.hostname);
@@ -539,16 +543,16 @@ void networking_start_services (netif_t *netif, netadapter_t *adapter)
             device_info[1].value = uitoa(GRBL_BUILD);
             mdns_service_add(NULL, "_device-info", "_tcp", 1, device_info, 3); // ESP-IDF does not allow port 0?
 
-            if(services.http)
-                mdns_service_add(NULL, "_http", "_tcp", network.http_port, &(mdns_txt_item_t){ .key = "path", .value = "/" }, 1);
-            if(services.webdav)
-                mdns_service_add(NULL, "_webdav", "_tcp", network.http_port, &(mdns_txt_item_t){ .key = "path", .value = "/" }, 1);
-            if(services.ftp)
-                mdns_service_add(NULL, "_ftp", "_tcp", network.ftp_port, &(mdns_txt_item_t){ .key = "path", .value = "/" }, 1);
-            if(services.websocket)
-                mdns_service_add(NULL, "_websocket", "_tcp", network.websocket_port, NULL, 0);
-            if(services.telnet)
-                mdns_service_add(NULL, "_telnet", "_tcp", network.telnet_port, NULL, 0);
+            if(adapter->services.http)
+                mdns_service_add(NULL, "_http", "_tcp", adapter->cfg.http_port, &(mdns_txt_item_t){ .key = "path", .value = "/" }, 1);
+            if(adapter->services.webdav)
+                mdns_service_add(NULL, "_webdav", "_tcp", adapter->cfg.http_port, &(mdns_txt_item_t){ .key = "path", .value = "/" }, 1);
+            if(adapter->services.ftp)
+                mdns_service_add(NULL, "_ftp", "_tcp", adapter->cfg.ftp_port, &(mdns_txt_item_t){ .key = "path", .value = "/" }, 1);
+            if(adapter->services.websocket)
+                mdns_service_add(NULL, "_websocket", "_tcp", adapter->cfg.websocket_port, NULL, 0);
+            if(adapter->services.telnet)
+                mdns_service_add(NULL, "_telnet", "_tcp", adapter->cfg.telnet_port, NULL, 0);
         }
     }
 
